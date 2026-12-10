@@ -46,7 +46,7 @@ RunningAverage raPressure(RA_FREQUENCY*RA_HIST_SECONDS);
 
 //Auto mode tuning
 #define COOLDOWN_MIN    3000  // ms, adaptive cooldown bounds
-#define COOLDOWN_MAX    60000
+#define COOLDOWN_MAX    300000
 #define TARGET_RAMP     20000 // ms; re-edging faster than this lengthens the next cooldown, slower shortens it
 #define RESUME_FRACTION 0.5   // stay stopped until delta falls below this fraction of stopDelta
 #define RISE_WINDOW     30    // ticks (~0.5 s at 60 Hz) over which the rate of rise is measured
