@@ -44,7 +44,17 @@ RunningAverage raPressure(RA_FREQUENCY*RA_HIST_SECONDS);
 #define MOT_MAX_SPEED 256
 #define MOT_MIN_SPEED 40
 
-#define COOLDOWN_TIME 1000
+//Auto mode tuning
+#define COOLDOWN_MIN    3000  // ms, adaptive cooldown bounds
+#define COOLDOWN_MAX    60000
+#define TARGET_RAMP     20000 // ms; re-edging faster than this lengthens the next cooldown, slower shortens it
+#define RESUME_FRACTION 0.5   // stay stopped until delta falls below this fraction of stopDelta
+#define RISE_WINDOW     30    // ticks (~0.5 s at 60 Hz) over which the rate of rise is measured
+#define RISE_FRACTION   0.25  // stop early if delta rose this fraction of stopDelta within RISE_WINDOW...
+#define RISE_FLOOR      0.5   // ...while already above this fraction of stopDelta
+#define FAST_RAMP_TO    0.6   // ramp quickly up to this fraction of the last edge speed, then slowly
+#define STUCK_TIME      120000 // ms stopped after which the baseline adapts regardless (e.g. plug shifted)
+#define BASELINE_FRACTION 0.25 // only feed the baseline with readings below this fraction of stopDelta
 
 ////=======State Machine Modes=========================
 #define State_MANUAL    0
@@ -68,7 +78,12 @@ int buttonMode = ButtonMode_NONE;
 
 int lastButtonState = ButtonState_UP;
 int buttonPressTimestamp = 0;
-int cooldownUntil = 0;
+unsigned long cooldownUntil = 0;
+unsigned long cooldownTime = COOLDOWN_MIN;
+unsigned long rampStart = 0; // when the motor last restarted
+unsigned long lastEdge = 0;  // when the last edge (stop) happened
+float edgeSpeed = 0;         // motor speed at the last edge
+float stopDelta = 1;         // current stop threshold, above baseline
 
 int get_button_state() {
     return digitalRead(ENC_SW) ? ButtonState_DOWN : ButtonState_UP;
@@ -119,6 +134,7 @@ void check_button() {
 void next_state() {
     state += 1;
     state = state % 2;
+    rampStart = millis();
 }
 
 void run_selected_mode() {
@@ -143,23 +159,39 @@ void mode_auto() {
 
     int delta = get_sensor() - avgPressure;
     int knob = get_encoder(0, 51);
-    float stopDelta = max(1.0, maximumDelta - (knob * sensitivityStep));
-
-    if(stopDelta < 1.0) {
-        stopDelta = 1;
-    }
+    stopDelta = max(1.0, maximumDelta - (knob * sensitivityStep));
 
     draw_bar(get_pressure_percentage_of(stopDelta));
     draw_multilevel_cursor(knob);
 
-    if(delta > stopDelta) {
-        cooldownUntil = millis() + COOLDOWN_TIME;
+    // Rate of rise: compare against delta RISE_WINDOW ticks ago, to catch the edge before the hard cutoff
+    static int deltaHist[RISE_WINDOW];
+    static int histIdx = 0;
+    int rise = delta - deltaHist[histIdx];
+    deltaHist[histIdx] = delta;
+    histIdx = (histIdx + 1) % RISE_WINDOW;
+
+    bool hardStop = delta > stopDelta;
+    bool risingStop = delta > stopDelta * RISE_FLOOR && rise > stopDelta * RISE_FRACTION;
+    bool notRecovered = is_cooldown() && delta > stopDelta * RESUME_FRACTION;
+
+    if(hardStop || risingStop || notRecovered) {
+        if(motSpeed > 0) { // a new edge, not a re-trigger during cooldown
+            // Re-edged quickly = arousal still high, so back off longer; slowly = shorten
+            cooldownTime = (millis() - rampStart < TARGET_RAMP)
+                ? min(cooldownTime * 3 / 2, (unsigned long)COOLDOWN_MAX)
+                : max(cooldownTime * 4 / 5, (unsigned long)COOLDOWN_MIN);
+            edgeSpeed = motSpeed;
+            lastEdge = millis();
+        }
+        cooldownUntil = millis() + cooldownTime;
         motSpeed = 0;
     }
 
     if(!is_cooldown()) {
-        float motIncrement = 0.1;
-        motSpeed += motIncrement;
+        if(motSpeed == 0) rampStart = millis();
+        // Fast up to just below the last edge speed, then slow approach
+        motSpeed += (motSpeed < edgeSpeed * FAST_RAMP_TO) ? 0.5 : 0.1;
     }
 }
 
@@ -269,7 +301,10 @@ int get_sensor() {
 void update_sensor_average() {
     sampleTick++; //Add pressure samples to the running average slower than 60Hz
 //    if (sampleTick % RA_TICK_PERIOD == 0) {
-    if (sampleTick % 50 == 0) {
+    // Keep arousal out of the baseline, or the threshold creeps up over a session.
+    // Escape hatch: if stopped a long time, adapt anyway so a shifted plug can't lock the motor off.
+    bool stuck = motSpeed == 0 && millis() - lastEdge > STUCK_TIME;
+    if (sampleTick % 50 == 0 && (get_sensor() - avgPressure < stopDelta * BASELINE_FRACTION || stuck)) {
         raPressure.addValue(get_sensor());
         avgPressure = raPressure.getAverage();
     }
@@ -340,6 +375,10 @@ void setup(){
     FastLED.setBrightness(BRIGHTNESS);
 
     maximumDelta = 4096.0 - get_sensor();
+    stopDelta = maximumDelta;
+    // Fill the baseline so single samples can't swing it (and the gate in update_sensor_average can open)
+    for (int i = 0; i < RA_FREQUENCY*RA_HIST_SECONDS; i++) raPressure.addValue(get_sensor());
+    avgPressure = raPressure.getAverage();
 
     delay(1000); // 1 second delay for recovery
 
